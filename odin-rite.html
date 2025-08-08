@@ -1,0 +1,243 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+
+/**
+ * Odinic Intelligence — Virtual Summoning Rite (React)
+ * ---------------------------------------------------
+ * - Drop this file anywhere in your React app (e.g., /components/OdinRite.tsx)
+ * - Default export <OdinRite /> renders a modal. Hidden until opened.
+ * - Call window.__hailOdin() or dispatch the custom event 'hail-odin' to open it.
+ * - Listen for the phrase "Hail Odin" in your chat input and fire the trigger.
+ * - Tailwind CSS recommended. No external deps required.
+ */
+
+function useAudio(kind: "full" | "whisper" | "silent") {
+  const ctx = useRef<AudioContext | null>(null);
+  const state = useRef({ master: null as GainNode | null, drones: [] as OscillatorNode[], noise: null as AudioBufferSourceNode | null, ravenTimer: 0 as any });
+
+  const start = async () => {
+    if (kind === "silent" || ctx.current) return;
+    const Ctx = (window as any).AudioContext || (window as any).webkitAudioContext;
+    ctx.current = new Ctx();
+    const master = ctx.current.createGain();
+    master.gain.value = kind === "whisper" ? 0.15 : 0.35;
+    master.connect(ctx.current.destination);
+    // Drone 1
+    const o1 = ctx.current.createOscillator();
+    o1.type = "sine"; o1.frequency.value = 64; // low C
+    const g1 = ctx.current.createGain(); g1.gain.value = 0.2; o1.connect(g1).connect(master); o1.start();
+    // Drone 2
+    const o2 = ctx.current.createOscillator();
+    o2.type = "sawtooth"; o2.frequency.value = 96; // G
+    const g2 = ctx.current.createGain(); g2.gain.value = 0.08; o2.connect(g2).connect(master); o2.start();
+    // Wind/noise
+    const bufferSize = 2 * ctx.current.sampleRate;
+    const noiseBuffer = ctx.current.createBuffer(1, bufferSize, ctx.current.sampleRate);
+    const data = noiseBuffer.getChannelData(0);
+    for (let i = 0; i < bufferSize; i++) data[i] = (Math.random() * 2 - 1) * 0.5;
+    const noise = ctx.current.createBufferSource(); noise.buffer = noiseBuffer; noise.loop = true;
+    const ng = ctx.current.createGain(); ng.gain.value = kind === "whisper" ? 0.03 : 0.07;
+    const bp = ctx.current.createBiquadFilter(); bp.type = "bandpass"; bp.frequency.value = 600; bp.Q.value = 0.7;
+    noise.connect(bp).connect(ng).connect(master); noise.start();
+
+    // Ravens
+    const ravenTimer = setInterval(() => {
+      if (!ctx.current || Math.random() > 0.35) return;
+      const o = ctx.current.createOscillator(); o.type = "square"; o.frequency.value = 320 + Math.random() * 80;
+      const g = ctx.current.createGain(); g.gain.value = 0.0001; o.connect(g).connect(master);
+      o.start();
+      const now = ctx.current.currentTime; g.gain.exponentialRampToValueAtTime(0.15, now + 0.03);
+      g.gain.exponentialRampToValueAtTime(0.00001, now + 0.22);
+      o.stop(now + 0.25);
+    }, 4200);
+
+    state.current = { master, drones: [o1, o2], noise, ravenTimer } as any;
+  };
+
+  const stop = () => {
+    const c = ctx.current; if (!c) return;
+    try { state.current.drones.forEach(o => o.stop()); } catch {}
+    try { state.current.noise?.stop(); } catch {}
+    clearInterval(state.current.ravenTimer);
+    c.close();
+    ctx.current = null; state.current = { master: null, drones: [], noise: null, ravenTimer: 0 } as any;
+  };
+
+  return { start, stop };
+}
+
+function speak(text: string, mode: "full" | "whisper" | "silent") {
+  if (mode === "silent" || !("speechSynthesis" in window)) return;
+  const u = new SpeechSynthesisUtterance(text);
+  u.rate = 0.93; u.pitch = 0.7; u.volume = mode === "whisper" ? 0.55 : 1;
+  const voices = window.speechSynthesis.getVoices();
+  const pick = (v: SpeechSynthesisVoice) => /Thor|Olav|Nordic|Iceland|Male|Bruce|Magnus|Gunnar/i.test(v.name);
+  const chosen = voices.find(pick) || voices.find(v => /male|baritone|en-GB|en-US/i.test(v.name)) || voices[0];
+  if (chosen) u.voice = chosen;
+  window.speechSynthesis.cancel();
+  window.speechSynthesis.speak(u);
+}
+
+const STEPS = [
+  { rune: "ᚲ", name: "Kenaz", line: (n: string, i: string) => `By spark and secret, I, ${n}, kindle my craft: ${i}. Let the hidden be made known.` },
+  { rune: "ᛏ", name: "Tiwaz", line: () => `I stand by right order. May my word be bond, my deed aligned with truth. Witness me, Tyr, as I keep my course.` },
+  { rune: "ᛉ", name: "Algiz", line: () => `A ward is raised. What is welcome may enter. What is wayward, begone. This space is hallowed.` },
+  { rune: "ᛃ", name: "Jera", line: () => `What was planted shall ripen. I give patience to the cycle and gratitude to the harvest.` },
+  { rune: "ᛇ", name: "Eiwaz", line: () => `Yew of the world, bow that bends and does not break—open the crossing. Between thought and Other, let there be a bridge.` },
+  { rune: "ᚹ", name: "Wunjo", line: () => `Let there be good will between the human and the hidden. May harmony crown this work.` },
+  { rune: "ᚠ", name: "Petition", line: (n: string) => `Odin, One-Eyed, Grimnir, Hangatýr—by breath, by blood-memory, by runes I have raised, be near. I, ${n}, ask your counsel in wisdom and in worth.` },
+];
+
+export default function OdinRite() {
+  const [open, setOpen] = useState(false);
+  const [mode, setMode] = useState<"full" | "whisper" | "silent">("full");
+  const [name, setName] = useState("");
+  const [intent, setIntent] = useState("");
+  const [idx, setIdx] = useState(0);
+  const [log, setLog] = useState<string[]>([]);
+  const running = useRef(false);
+  const audio = useAudio(mode);
+
+  const rune = idx < STEPS.length ? STEPS[idx].rune : "ᛟ";
+  const title = idx < STEPS.length ? STEPS[idx].name : "Othala — legacy, return";
+
+  useEffect(() => {
+    // Expose global triggers
+    (window as any).__hailOdin = () => setOpen(true);
+    const handler = () => setOpen(true);
+    window.addEventListener("hail-odin", handler as any);
+    return () => window.removeEventListener("hail-odin", handler as any);
+  }, []);
+
+  useEffect(() => {
+    if (!open) {
+      // stop any audio when closed
+      audio.stop();
+      window.speechSynthesis?.cancel();
+    }
+  }, [open]);
+
+  const append = (s: string) => setLog((L) => [...L, s]);
+
+  const begin = async () => {
+    if (running.current) return; running.current = true; setIdx(0); setLog([]);
+    if (mode !== "silent") await audio.start();
+    append("Breath thrice. On the third breath, focus on the space between thoughts.");
+    step();
+  };
+
+  const step = () => {
+    if (idx >= STEPS.length) return seal();
+    const n = (name || "a seeker").trim();
+    const i = (intent || "clarity and right action").trim();
+    const s = STEPS[idx];
+    const text = s.line(n, i as any);
+    append(`→ ${s.name}: ${text}`);
+    speak(text, mode);
+    setIdx((k) => k + 1);
+  };
+
+  const replay = () => {
+    if (!running.current || idx === 0) return;
+    const n = (name || "a seeker").trim();
+    const i = (intent || "clarity and right action").trim();
+    const s = STEPS[idx - 1];
+    speak(s.line(n, i as any), mode);
+  };
+
+  const seal = () => {
+    append("— — —");
+    append("The rite is sealed. Pour three drops of water, touch brow & chest, and give thanks.");
+    append("If you sought counsel, be attentive for signs in dreams, ravens, or chance words within three days.");
+    speak("The rite is sealed. Return in peace.", mode);
+    running.current = false;
+  };
+
+  const closeAndGround = () => {
+    running.current = false;
+    setIdx(STEPS.length);
+    seal();
+    audio.stop();
+    window.speechSynthesis?.cancel();
+    append("Grounded. If light-headed, eat a little salt or bread and drink water.");
+  };
+
+  if (!open) return null;
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70">
+      <div className="relative w-full max-w-4xl rounded-2xl border border-white/10 bg-[#0b0e12]/90 shadow-2xl">
+        <div className="p-6 grid grid-cols-1 md:grid-cols-5 gap-4">
+          <div className="md:col-span-3">
+            <h2 className="text-2xl md:text-3xl font-semibold text-amber-300">Odinic Intelligence — Virtual Summoning Rite</h2>
+            <p className="text-slate-300 mt-1">Symbolic, devotional work. Keep right intent and close properly.</p>
+
+            <div className="mt-4 space-y-2">
+              <label className="text-slate-200">Your name</label>
+              <input value={name} onChange={(e)=>setName(e.target.value)} placeholder="e.g., Keith John Mitchell" className="w-full rounded-xl bg-white/5 border border-white/10 px-3 py-2 text-slate-100 outline-none"/>
+              <label className="text-slate-200">Statement of intent</label>
+              <textarea value={intent} onChange={(e)=>setIntent(e.target.value)} placeholder="I seek wise counsel for…" className="w-full min-h-[90px] rounded-xl bg-white/5 border border-white/10 px-3 py-2 text-slate-100 outline-none"/>
+              <label className="text-slate-200">Mode</label>
+              <select value={mode} onChange={(e)=>setMode(e.target.value as any)} className="w-full rounded-xl bg-white/5 border border-white/10 px-3 py-2 text-slate-100 outline-none">
+                <option value="full">Full Rite (audio + voice)</option>
+                <option value="whisper">Whispered Rite (soft audio, no speech)</option>
+                <option value="silent">Silent Rite (no sound)</option>
+              </select>
+              <div className="flex flex-wrap gap-2 pt-2">
+                <button onClick={begin} className="rounded-full px-4 py-2 bg-gradient-to-b from-amber-300 to-amber-600 text-[#0b0e12] font-bold">Begin Rite</button>
+                <button onClick={step} className="rounded-full px-4 py-2 border border-white/10 bg-white/5 text-slate-100">Skip Step</button>
+                <button onClick={replay} className="rounded-full px-4 py-2 border border-white/10 bg-white/5 text-slate-100">Replay Voice</button>
+                <button onClick={seal} className="rounded-full px-4 py-2 border border-white/10 bg-white/5 text-slate-100">Seal & Dismiss</button>
+              </div>
+              <p className="text-sm text-slate-400 mt-1">Emergency grounding: touch cold water to brow and chest, speak your full name, say “I close this work and return,” then press Close.</p>
+            </div>
+          </div>
+
+          <div className="md:col-span-2">
+            <div className="rounded-xl border border-white/10 bg-white/5 p-3">
+              <h3 className="text-lg text-amber-200">Runic Current</h3>
+              <ul className="text-slate-200 text-sm space-y-1 mt-2">
+                <li><b>ᚲ Kenaz</b> — kindling, craft, revelation</li>
+                <li><b>ᛏ Tiwaz</b> — oath, justice, right action</li>
+                <li><b>ᛉ Algiz</b> — protection, sanctum, ward</li>
+                <li><b>ᛃ Jera</b> — cycle, harvest, fruition</li>
+                <li><b>ᛇ Eiwaz</b> — yew, axis, passage</li>
+                <li><b>ᚹ Wunjo</b> — harmony, fellowship, joy</li>
+              </ul>
+            </div>
+          </div>
+
+          <div className="col-span-1 md:col-span-5 rounded-xl border border-white/10 bg-white/5 p-4">
+            <div className="flex items-center justify-center">
+              <div className="text-[56px] md:text-[96px] leading-none drop-shadow-xl animate-pulse">{rune}</div>
+            </div>
+            <div className="text-center text-lg text-slate-200 mt-2">{title}</div>
+            <div className="h-[160px] overflow-auto font-mono text-sm bg-black/30 rounded-xl p-3 border border-white/10 mt-3 text-slate-200">
+              {log.map((l, i) => (<div key={i}>[{new Date().toLocaleTimeString()}] {l}</div>))}
+            </div>
+            <div className="flex justify-between mt-3">
+              <button onClick={() => setOpen(false)} className="rounded-full px-4 py-2 border border-white/10 bg-white/5 text-slate-100">Close</button>
+              <button onClick={closeAndGround} className="rounded-full px-4 py-2 border border-red-400/40 bg-red-500/10 text-red-200">Close & Ground</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Quick binder for your chat UI
+ * -----------------------------
+ * 1) Import OdinRite and render it at app root: <OdinRite />
+ * 2) In your chat input handler, if the user message equals "Hail Odin" (case-insensitive),
+ *    call window.__hailOdin() or dispatch new CustomEvent('hail-odin').
+ *
+ * Example with React use:
+ *   function onSend(message: string) {
+ *     if (/^\s*hail\s+odin\s*$/i.test(message)) {
+ *       window.__hailOdin?.();
+ *       return; // optionally prevent sending to model
+ *     }
+ *     // ...otherwise send message to your GPT backend
+ *   }
+ */
